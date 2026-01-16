@@ -206,6 +206,11 @@ uint8_t Alt_flag       = 0;
 // 速度目標Z
 float Z_dot_ref = 0.0f;
 
+static int64_t t_last_end = 0;     // 直前サイクルの“終了時刻”
+static int64_t t_min = LLONG_MAX, t_max = 0;
+static float  t_sum = 0; 
+static uint32_t cyc = 0;
+
 // 高度目標
 const float Alt_ref0   = 0.5f;
 volatile float Alt_ref = Alt_ref0;
@@ -217,32 +222,33 @@ uint8_t last_ahrs_reset_flag = 0;
 const int nx = 5;
 const int nu = 3;
 const int N = 20;
-Eigen::MatrixXf A(nx, nx);
-Eigen::MatrixXf B(nx, nu);
-Eigen::MatrixXf Q(nx, nx);
-Eigen::MatrixXf R(nu, nu);
 
-Eigen::MatrixXf Q_blk, R_blk, A_aug, B_aug, H, F_mpc, BtQ;
-Eigen::VectorXf x_ref_stack, rhs_full, U_full;
-Eigen::LLT<Eigen::MatrixXf> llt_H;
-// // 大型行列は全てヒープ（unique_ptr）
-// std::unique_ptr<Eigen::MatrixXf> Q_blk;
-// std::unique_ptr<Eigen::MatrixXf> R_blk;
-// std::unique_ptr<Eigen::MatrixXf> A_aug;
-// std::unique_ptr<Eigen::MatrixXf> B_aug;
-// std::unique_ptr<Eigen::MatrixXf> H;
-// std::unique_ptr<Eigen::MatrixXf> F_mpc;
+const int nxN = nx * N;
+const int nuN = nu * N;
+const int m_state = 2 * nxN;
+const int m_input = 2 * nuN;
+const int m       = m_state + m_input;
 
-// // // ループ用ワーク（ヒープ確保して使い回し）
-// std::unique_ptr<Eigen::VectorXf> x_ref_stack;
-// std::unique_ptr<Eigen::VectorXf> rhs_full;
-// std::unique_ptr<Eigen::VectorXf> U_full;
+// ==== MPC 用ワークベクトル ====
 
-// // // B_aug^T * Q_blk を前計算しておくとループが軽くなる
-// std::unique_ptr<Eigen::MatrixXf> BtQ;
+// 参照スタック x_ref_stack (NXN), QP右辺 rhs, 最適解 U
+Eigen::VectorXf x_ref_stack;     // size = NXN
+Eigen::VectorXf rhs_full;        // size = NUN
+Eigen::VectorXf U_full;          // size = NUN
 
-// H の前因子化（初期化時に一回だけ）
-// Eigen::LLT<Eigen::MatrixXf> llt_H;
+// ADMM ワークベクトル
+Eigen::VectorXf s_admm;          // size = M
+Eigen::VectorXf y_admm;          // size = M
+Eigen::VectorXf b_admm;          // size = M
+Eigen::VectorXf tmp_m_admm;      // size = M
+Eigen::VectorXf tmp_n_admm;      // size = NUN
+Eigen::VectorXf rhs_U_admm;      // size = NUN
+
+// ADMM パラメータ
+float rho_admm      = 0.1;  // ヘッダと揃える
+int   admm_max_iter = 20;
+float admm_eps_pri  = 1e-3f;
+float admm_eps_dual = 1e-3f;     // 今は未使用
 
 // 小さめのベクトルはそのまま
 Eigen::VectorXf x0(nx);
@@ -270,11 +276,182 @@ float get_trim_duty(float voltage);
 void flip(void);
 float get_rate_ref(float x);
 void mpc_init(int N,int nx,int nu);
+void mpc_cycle_end(void);
+void build_prediction_matrices(const Eigen::MatrixXd& A,
+                               const Eigen::MatrixXd& B,
+                               int N, int nx, int nu,
+                               Eigen::MatrixXd& Sx,  // (nx*N) x nx
+                               Eigen::MatrixXd& Su);
+
+void mpc_solve_admm(const Eigen::VectorXf& x0);
+
 // 割り込み関数
 // Intrupt function
 hw_timer_t* timer = NULL;
 void IRAM_ATTR onTimer() {
     Loop_flag = 1;
+}
+
+extern void taskCore0(void*){
+  TickType_t t0 = xTaskGetTickCount();
+  const TickType_t T = pdMS_TO_TICKS(10); // 100 Hz
+  for(;;){
+    // BLE / I2C / Madgwick など
+    // …（I2Cはタイムアウト短め・非ブロッキングに）
+    static uint8_t led = 1;
+    float sense_time;
+    // // 割り込みにより400Hzで以降のコードが実行
+    // while (Loop_flag == 0);
+    // Loop_flag = 0;
+
+    E_time           = micros();
+    Old_Elapsed_time = Elapsed_time;
+    Elapsed_time     = 1e-6 * (E_time - S_time);
+    Interval_time    = Elapsed_time - Old_Elapsed_time;
+    Timevalue += 0.0025f;
+
+    // Read Sensor Value
+    sense_time       = sensor_read();
+    uint32_t cs_time = micros();
+
+    // LED Drive
+    led_drive();
+
+    // if (Interval_time>0.006)USBSerial.printf("%9.6f\n\r", Interval_time);
+    // USBSerial.printf("Mode=%d OverG=%d\n\r", Mode, OverG_flag);
+    // Begin Mode select
+    if (Mode == INIT_MODE) {
+        motor_stop();
+        Elevator_center    = 0.0f;
+        Aileron_center     = 0.0f;
+        Rudder_center      = 0.0f;
+        Roll_angle_offset  = 0.0f;
+        Pitch_angle_offset = 0.0f;
+        Yaw_angle_offset   = 0.0f;
+        sensor_reset_offset();
+        Mode = AVERAGE_MODE;
+        continue;
+    } else if (Mode == AVERAGE_MODE) {
+        motor_stop();
+        // Gyro offset Estimate
+        if (OffsetCounter < AVERAGENUM) {
+            sensor_calc_offset_avarage();
+            OffsetCounter++;
+            continue;
+        }
+        // Mode change
+        // Mode   = PARKING_MODE;
+        // Mode   = FLIGHT_MODE;
+        Mode    = ANGLE_AVERAGE_MODE;
+        S_time = micros();
+        continue;
+    } else if(Mode == ANGLE_AVERAGE_MODE){
+        motor_stop();
+        // Gyro offset Estimate
+        if (AngleOffsetCounter < AVERAGENUM) {
+            sensor_calc_ang_offset_avarage();
+            AngleOffsetCounter++;
+            continue;
+        }
+        printf("Roll_angle_offset=%9.6f Pitch_angle_offset=%9.6f\n\r", Roll_angle_offset, Pitch_angle_offset);
+        // Mode change
+        Mode   = PARKING_MODE;
+        // Mode   = FLIGHT_MODE;
+        S_time = micros();
+        start_tone();
+        continue;
+    }
+    else if (Mode == FLIGHT_MODE) {
+        Control_period = Interval_time;
+
+        // Judge Mode change
+        if (judge_mode_change() == 1) Mode = AUTO_LANDING_MODE;
+        if (rc_isconnected() == 0) Mode = AUTO_LANDING_MODE;
+        // if (Range0flag == 20) Mode = AUTO_LANDING_MODE;
+        if (OverG_flag == 1) Mode = PARKING_MODE;
+        if (Mode != OldMode) ahrs_reset();
+
+        // Get command
+        get_command();
+
+        // Angle Control
+        // angle_control();
+
+        // Rate Control
+        // rate_control();
+    } 
+    else if (Mode == PARKING_MODE) {
+        // Judge Mode change
+        if (judge_mode_change() == 1) {
+            for (int i = 0; i < 20; i++) {
+                ahrs_reset();
+            }
+            Mode = FLIGHT_MODE;
+        }
+        if (last_ahrs_reset_flag != ahrs_reset_flag) {
+            if (ahrs_reset_flag == 1) {
+                buzzer_sound(4000, 200);
+                ahrs_reset();
+            }
+            last_ahrs_reset_flag = ahrs_reset_flag;
+        }
+
+        // Parking
+        motor_stop();
+        OverG_flag = 0;
+        Thrust0    = 0.0;
+        Alt_flag   = 0;
+        // flip reset
+        Roll_rate_reference  = 0;
+        Ahrs_reset_flag      = 0;
+        Flip_counter         = 0;
+        Flip_flag            = 0;
+        Range0flag           = 0;
+        Alt_ref              = Alt_ref0;
+        Stick_return_flag    = 0;
+        Landing_state        = 0;
+        Auto_takeoff_counter = 0;
+        Thrust_filtered.reset();
+        EstimatedAltitude.reset();
+        Duty_fr.reset();
+        Duty_fl.reset();
+        Duty_rr.reset();
+        Duty_rl.reset();
+        // if(Mode != OldMode)ahrs_reset();
+    } else if (Mode == AUTO_LANDING_MODE) {
+        if (auto_landing() == 1) Mode = PARKING_MODE;
+        if (judge_mode_change() == 1) Mode = PARKING_MODE;
+
+        // Angle Control
+        // angle_control();
+
+        // Rate Control
+        // rate_control();
+    }
+    //// Telemetry
+    // telemetry_fast();
+    telemetry();
+
+    uint32_t ce_time = micros();
+    Dt_time          = ce_time - cs_time;
+    OldMode          = Mode;  // Memory now mode
+    // End of Loop_400Hz function
+
+    vTaskDelayUntil(&t0, T);
+  }
+}
+
+extern void taskCore1(void*){
+  TickType_t t0 = xTaskGetTickCount();
+  const TickType_t T = pdMS_TO_TICKS(10); // 100 Hz
+  for(;;){
+    mpc_cycle_end(); 
+    // センサ共有バッファを読む → tiny_solve() → PWM更新
+    if (Mode == FLIGHT_MODE){
+        rate_control();
+    }
+    vTaskDelayUntil(&t0, T);
+  }
 }
 
 // Initialize Multi copter
@@ -309,11 +486,11 @@ void init_copter(void) {
 
     // 割り込み設定
     // Initialize intrupt
-    timer = timerBegin(0, 80, true);
-    timerAttachInterrupt(timer, &onTimer, true);
-    timerAlarmWrite(timer, 2500, true);
-    // timerAlarmWrite(timer, 10000, true);
-    timerAlarmEnable(timer);
+    // timer = timerBegin(0, 80, true);
+    // timerAttachInterrupt(timer, &onTimer, true);
+    // timerAlarmWrite(timer, 2500, true);
+    // // timerAlarmWrite(timer, 10000, true);
+    // timerAlarmEnable(timer);
 
     mpc_init(N,nx,nu);
     // init button G0
@@ -321,99 +498,144 @@ void init_copter(void) {
 
     setup_pwm_buzzer();
 
+    xTaskCreatePinnedToCore(taskCore0, "ble_i2c_task",
+                          4096, nullptr, 5, nullptr, 0);   // core0
+    xTaskCreatePinnedToCore(taskCore1, "mpc_pwm_task",
+                          6144, nullptr, 6, nullptr, 1);   // core1
+
+
     USBSerial.printf("Finish StampFly init!\r\n");
     USBSerial.printf("Enjoy Flight!\r\n");
     start_tone();
 }
 
-void mpc_init(int N,int nx,int nu){
-    // A << 0, 0, 0, 1, 0,
-    //     0, 0, 0, 0, 1,
-    //     0, 0, 0, 0, 0,
-    //     0, 0, 0, 0, 0,
-    //     0, 0, 0, 0, 0;
-    // A << 0, 0, 1, 0, 0,
-    //     0, 0, 0, 1, 0,
-    //     0, 0, 0, 0, 0,
-    //     0, 0, 0, 0, 0,
-    //     0, 0, 0, 0, 0;
-    A << 1, 0, 0.0025, 0, 0,
-        0, 1, 0, 0.0025, 0,
-        0, 0, 1, 0, 0,
-        0, 0, 0, 1, 0,
-        0, 0, 0, 0, 1;
+void mpc_init(int N_in, int nx_in, int nu_in)
+{
+    // // 引数とヘッダ定義の整合チェック（任意）
+    // if (N_in != N || nx_in != nx || nu_in != nu) {
+    //     printf("[mpc_init] dimension mismatch! "
+    //            "args (N=%d, nx=%d, nu=%d) vs header (N=%d, nx=%d, nu=%d)\n",
+    //            N_in, nx_in, nu_in, N, nx, nu);
+    //     // 必要ならここで return や abort
+    // }
 
-    B << 0, 0, 0,
-        0, 0, 0,
-        276.9f*0.0025, 0, 0,
-        0, 276.9f*0.0025, 0,
-        0, 0, 304.6f*0.0025;
-
-    // === 2. 重み行列QとRの定義 ===
-    Q = Eigen::MatrixXf::Identity(nx, nx) * 1.0f;
-    Q(0,0)=20.0f; Q(1,1)=20.0f; Q(2,2)=0.1f; Q(3,3)=0.1f; Q(4,4)=20.0f;
-
-    R = Eigen::MatrixXf::Identity(nu, nu);
-    R(0,0)=1.0f; R(1,1)=1.0f; R(2,2)=1.0f;
-
-    const float q_c = 0.1f;             // 小さめから
-    Q(0,2)=Q(2,0)=q_c;  // roll ↔ p_rate
-    Q(1,3)=Q(3,1)=q_c;  // pitch↔ q_rate
-
-    const int nxN = nx * N, nuN = nu * N;
-
-    Q_blk.setZero(nxN, nxN);
-    R_blk.setZero(nuN, nuN);
-    for (int i = 0; i < N; ++i) {
-    Q_blk.block(i*nx, i*nx, nx, nx) = Q;
-    R_blk.block(i*nu, i*nu, nu, nu) = R;
-    }
-
-    //終端重みQfの追加
-    Eigen::MatrixXf Qf = Q;
-    Qf(0,0) *= 30.f;
-    Qf(1,1) *= 30.f;
-    // yaw 側は用途次第
-    Q_blk.setZero(nxN, nxN);
-    for (int i = 0; i < N; ++i) {
-    Q_blk.block(i*nx, i*nx, nx, nx) = (i==N-1) ? Qf : Q;
-    }
-
-    // === 4. A_aug と B_aug の構築（グローバル MatrixXf をそのまま使用） ===
-    A_aug.setZero(nxN, nx);
-    B_aug.setZero(nxN, nuN);
-    // A^(i+1) を逐次で作る（Apow = A^1 から開始）
-    Eigen::MatrixXf Apow = A;  // A^{1}
-    for (int i = 0; i < N; ++i) {
-        if (i == 0) {
-            Apow = A;                  // A^{1}
-        } else {
-            // Apow ← A^{i} * A = A^{i+1}
-            Apow.noalias() = Apow * A;
-            // Apow = Apow * A;
-        }
-        A_aug.block(i * nx, 0, nx, nx) = Apow;
-
-        // 行 i の B ブロック列を埋める：j = i..0 の順で A_pow を右から A 掛け
-        Eigen::MatrixXf A_pow = Eigen::MatrixXf::Identity(nx, nx);  // A^{0}
-        for (int j = i; j >= 0; --j) {
-            // 列 j ブロックに A^{i-j} B
-            B_aug.block(i * nx, j * nu, nx, nu) = A_pow * B;
-            // 次の j-1 用に A_pow ← A^{i-j} * A = A^{i-(j-1)}
-            A_pow.noalias() = A_pow * A;
-            // A_pow = A_pow * A;
-        }
-    }
-
-    H     = B_aug.transpose() * Q_blk * B_aug + R_blk;
-    F_mpc = B_aug.transpose() * Q_blk * A_aug;
-    BtQ   = B_aug.transpose() * Q_blk;
-
-    x_ref_stack.setZero(nxN);
+    // === 1. MPC 用ベクトルを確保 ===
+    x_ref_stack.resize(nxN);
     rhs_full.resize(nuN);
     U_full.resize(nuN);
 
-    llt_H.compute(H);  // 初期化時に1回だけ因子化
+    x_ref_stack.setZero();
+    rhs_full.setZero();
+    U_full.setZero();
+
+    // === 2. ADMM 用ベクトルを確保 ===
+    const int m_state = 2 * nxN;
+    const int m_input = 2 * nuN;
+    const int m       = m_state + m_input;   // これはヘッダの M と同じはず
+
+    s_admm.resize(m);
+    y_admm.resize(m);
+    b_admm.resize(m);
+    tmp_m_admm.resize(m);
+    tmp_n_admm.resize(nuN);
+    rhs_U_admm.resize(nuN);
+
+    s_admm.setZero();
+    y_admm.setZero();
+    b_admm.setZero();
+    tmp_m_admm.setZero();
+    tmp_n_admm.setZero();
+    rhs_U_admm.setZero();
+
+    // === 3. ADMM パラメータ ===
+    rho_admm      = 0.1f;   // ヘッダに埋め込んだ値
+    admm_max_iter = 20;         // 適宜調整
+    admm_eps_pri  = 1e-3f;
+    admm_eps_dual = 1e-3f;
+
+    printf("MPC init (using precomputed matrices) done.\n\r");
+}
+
+void mpc_solve_admm(const Eigen::VectorXf& x0)
+{
+    // const 配列を Eigen::Map で行列/ベクトルとして見る
+    Eigen::Map<const Eigen::Matrix<float, m,   nx,  Eigen::ColMajor>> Gx(Gx_data);
+    Eigen::Map<const Eigen::Matrix<float, m,   nuN, Eigen::ColMajor>> Gu(Gu_data);
+    Eigen::Map<const Eigen::Matrix<float, m,   1,   Eigen::ColMajor>> h(h_data);
+    Eigen::Map<const Eigen::Matrix<float, nuN, nuN, Eigen::ColMajor>> L(L_data);  // P = L Lᵀ
+
+    // 1) b = h - Gx * x0
+    b_admm.noalias() = h;
+    b_admm.noalias() -= Gx * x0;
+
+    // 2) ADMM 反復ループ内で Gu を使う
+    for (int k = 0; k < admm_max_iter; ++k) {
+
+        // (1) U 更新:
+        //  tmp_m = b - s - y
+        tmp_m_admm.noalias()  = b_admm;
+        tmp_m_admm.noalias() -= s_admm;
+        tmp_m_admm.noalias() -= y_admm;
+
+        //  tmp_n = Guᵀ (b - s - y)
+        tmp_n_admm.noalias() = Gu.transpose() * tmp_m_admm;
+
+        //  rhs_U = rhs_full + ρ * tmp_n
+        rhs_U_admm.noalias() = rhs_full + rho_admm * tmp_n_admm;
+
+        //  P U = rhs_U を Cholesky L で解く（前進・後退代入）
+        //  前進代入: L * y_tmp = rhs_U
+        Eigen::VectorXf y_tmp(nuN);
+        for (int i = 0; i < nuN; ++i) {
+            float sum = rhs_U_admm[i];
+            for (int j = 0; j < i; ++j) {
+                sum -= L(i, j) * y_tmp[j];
+            }
+            y_tmp[i] = sum / L(i, i);
+        }
+        //  後退代入: Lᵀ * U = y_tmp
+        for (int i = nuN - 1; i >= 0; --i) {
+            float sum = y_tmp[i];
+            for (int j = i + 1; j < nuN; ++j) {
+                sum -= L(j, i) * U_full[j];
+            }
+            U_full[i] = sum / L(i, i);
+        }
+
+        // (2) s 更新: s = max(0, b - Gu U - y)
+        tmp_m_admm.noalias()  = b_admm;
+        tmp_m_admm.noalias() -= Gu * U_full;
+        tmp_m_admm.noalias() -= y_admm;
+        s_admm = tmp_m_admm.cwiseMax(0.0f);
+
+        // (3) y 更新: y = y + Gu U + s - b
+        tmp_m_admm.noalias()  = Gu * U_full;
+        tmp_m_admm.noalias() += s_admm;
+        tmp_m_admm.noalias() -= b_admm;
+        y_admm += tmp_m_admm;
+
+        float r_norm = tmp_m_admm.norm();
+        if (r_norm < admm_eps_pri) {
+            break;
+        }
+    }
+}
+
+void mpc_cycle_end() {
+  int64_t now = esp_timer_get_time();   // μs（起動後の経過）
+  if (t_last_end != 0) {
+    int64_t dt = now - t_last_end;      // ← 周期 = 前回end→今回endの差
+    t_min = std::min(t_min, dt);
+    t_max = std::max(t_max, dt);
+    t_sum += dt;
+    if ((++cyc % 50) == 0) {
+      float avg = t_sum / cyc;
+      float hz  = 1e6 / avg;
+      printf("[MPC] period avg=%.3f ms  min=%.3f  max=%.3f  ~%.1f Hz\n",
+             avg/1000.0, t_min/1000.0, t_max/1000.0, hz);
+    }
+  }
+  t_last_end = now;
 }
 
 // Main loop
@@ -1046,27 +1268,110 @@ void rate_control(void) {
         float pitch_ref = Pitch_angle_reference;
         float roll_ang = (Roll_angle - Roll_angle_offset);
         float pitch_ang = (Pitch_angle - Pitch_angle_offset);
-
+        
+        //----------------制約無しMPCの実装----------------
         // 1) 現状態と参照を詰める（nx = 5）
+        // x0    << roll_ang,  pitch_ang,  p_rate, q_rate, r_rate;
+        // x_ref << roll_ref,  pitch_ref,  0.0f,   0.0f,   r_ref;  // ← 末尾の 'å' は削除
+
+        // // 2) 参照スタック x_ref_stack を更新（N 個ぶん同じ参照を積む）
+        // x_ref_stack.setZero();                          // 事前に nx*N で確保済み
+        // for (int i = 0; i < N; ++i) {
+        //     x_ref_stack.segment(i * nx, nx) = x_ref;    // [i*nx : (i+1)*nx) に詰める
+        // }
+
+        // // 3) 右辺ベクトル rhs_full = (BᵀQ_blk) x_ref_stack - F_mpc x0
+        // //    ※ BtQ, F_mpc, rhs_full は init で確保済み（動的サイズ）を使い回し
+        // rhs_full.noalias()  = BtQ   * x_ref_stack;      // BtQ は (nuN x nxN)
+        // rhs_full.noalias() -= F_mpc * x0;               // F_mpc は (nuN x nx)
+
+        // // 4) H * U_full = rhs_full を解く（H は init 時に LLT 因子化済み）
+        // U_full.noalias() = llt_H.solve(rhs_full);       // U_full は (nuN)
+
+        // // 5) 最初の制御入力（k=0 の u）だけ取り出す
+        // u0 = U_full.head(nu);                           // u0 は (nu)
+
+        //---------------------ADMM実装---------------------
+        // 1) 現状態と参照を詰める（nx = 5）
+        Eigen::VectorXf x0(nx), x_ref(nx);
+
         x0    << roll_ang,  pitch_ang,  p_rate, q_rate, r_rate;
-        x_ref << roll_ref,  pitch_ref,  0.0f,   0.0f,   r_ref;  // ← 末尾の 'å' は削除
+        x_ref << roll_ref,  pitch_ref,  0.0f,   0.0f,   r_ref;
 
         // 2) 参照スタック x_ref_stack を更新（N 個ぶん同じ参照を積む）
-        x_ref_stack.setZero();                          // 事前に nx*N で確保済み
         for (int i = 0; i < N; ++i) {
-            x_ref_stack.segment(i * nx, nx) = x_ref;    // [i*nx : (i+1)*nx) に詰める
+            x_ref_stack.segment(i * nx, nx) = x_ref;
         }
 
         // 3) 右辺ベクトル rhs_full = (BᵀQ_blk) x_ref_stack - F_mpc x0
-        //    ※ BtQ, F_mpc, rhs_full は init で確保済み（動的サイズ）を使い回し
-        rhs_full.noalias()  = BtQ   * x_ref_stack;      // BtQ は (nuN x nxN)
-        rhs_full.noalias() -= F_mpc * x0;               // F_mpc は (nuN x nx)
+        // rhs_full.noalias()  = BtQ   * x_ref_stack;      // BtQ は (nuN x nxN)
+        // rhs_full.noalias() -= F_mpc * x0;               // F_mpc は (nuN x nx)
 
-        // 4) H * U_full = rhs_full を解く（H は init 時に LLT 因子化済み）
-        U_full.noalias() = llt_H.solve(rhs_full);       // U_full は (nuN)
+        // どこか関数の先頭などで Map を定義（スコープ内で使う）
+        Eigen::Map<const Eigen::Matrix<float, nuN, nxN, Eigen::ColMajor>> BtQ(BtQ_data);
+        Eigen::Map<const Eigen::Matrix<float, nuN, nx,  Eigen::ColMajor>> Fmpc(Fmpc_data);
+
+        // x0 : (NX) の状態ベクトル、x_ref_stack : (NXN)
+        rhs_full.noalias()  = BtQ   * x_ref_stack;
+        rhs_full.noalias() -= Fmpc  * x0;
+
+        // 4) （元）制約なし: H * U_full = rhs_full
+        // U_full.noalias() = llt_H.solve(rhs_full);
+
+        // 4') ADMM で制約付き QP を解く
+        mpc_solve_admm(x0);
 
         // 5) 最初の制御入力（k=0 の u）だけ取り出す
-        u0 = U_full.head(nu);                           // u0 は (nu)
+        Eigen::Vector3f u0;    // nu = 3
+        u0 = U_full.head(nu);
+
+        //ADMM実装
+        // ワークのサイズ
+        // const int nU = nu*(N-1);   // U の次元
+        // const int nS = nx*N;       // s (= state stack) の次元
+
+        // // ADMM 変数
+        // Eigen::VectorXd U   = U_ws;                    // 入力のウォームスタート（前周期シフト）
+        // Eigen::VectorXd z_u = U;                       // 入力の合意変数
+        // Eigen::VectorXd y_u = Eigen::VectorXd::Zero(nU);
+
+        // Eigen::VectorXd s   = Eigen::VectorXd::Zero(nS); // 状態の合意変数
+        // Eigen::VectorXd y_s = Eigen::VectorXd::Zero(nS);
+
+        // // 制約境界（全ホライゾンぶんを縦に積む）
+        // Eigen::VectorXd u_min_vec(nU), u_max_vec(nU);  // 既存の箱制約を展開
+        // Eigen::VectorXd x_min_vec(nS), x_max_vec(nS);  // 姿勢角・角速度の上下限を展開
+        // // ... 各時刻の制約を詰めるヘルパを用意しておく ...
+
+        // for (int admm_it = 0; admm_it < max_it; ++admm_it)
+        // {
+        //     // ---- U-update ----
+        //     // 従来の rhs_full に ADMM の2つの合意項を加える
+        //     //   rhs_base = BtQ * x_ref_stack - F_mpc * x0;  // 既存の凝縮QP右辺
+        //     Eigen::VectorXd rhs = rhs_base
+        //                         + rho_u * (z_u - y_u / rho_u)
+        //                         + rho_s * (Su.transpose() * (s - Sx * x0 - y_s / rho_s));
+
+        //     U.noalias() = llt_M.solve(rhs);  // (H + ρu I + ρs SuᵀSu) U = rhs
+
+        //     // ---- z_u-update（入力のボックス射影）----
+        //     Eigen::VectorXd Uz = U + y_u / rho_u;
+        //     for (int i = 0; i < nU; ++i)
+        //         z_u[i] = std::min(std::max(Uz[i], u_min_vec[i]), u_max_vec[i]);
+
+        //     // ---- s-update（状態のボックス射影）----
+        //     Eigen::VectorXd s_tilde = Su * U + Sx * x0 + y_s / rho_s;
+        //     for (int i = 0; i < nS; ++i)
+        //         s[i] = std::min(std::max(s_tilde[i], x_min_vec[i]), x_max_vec[i]);
+
+        //     // ---- dual updates ----
+        //     y_u.array() += rho_u * (U - z_u).array();
+        //     y_s.array() += rho_s * ((Su * U + Sx * x0) - s).array();
+
+        //     // （任意）停止判定：‖U−z_u‖∞, ‖SuU+Sx x0 − s‖∞ など
+        //     if (stopping_criteria(U, z_u, Su*U + Sx*x0, s)) break;
+        // }
+
         
         //Rate Control PID
         // Roll_rate_command  = u0(0)/3.7f; //Duty変換
@@ -1163,6 +1468,35 @@ void rate_control(void) {
         }
     }
 }
+
+// 1) 予測行列を構築（x_stack = [x1; x2; ...; xN]）
+void build_prediction_matrices(const Eigen::MatrixXd& A,
+                               const Eigen::MatrixXd& B,
+                               int N, int nx, int nu,
+                               Eigen::MatrixXd& Sx,  // (nx*N) x nx
+                               Eigen::MatrixXd& Su)  // (nx*N) x (nu*(N-1))
+{
+    Sx.setZero(nx*N, nx);
+    Su.setZero(nx*N, nu*(N-1));
+
+    Eigen::MatrixXd Ak = A;
+    // 行ごとに xi = A^i x0 + Σ A^{i-1-j} B u_j
+    for (int i = 0; i < N; ++i) {
+        // Sx ブロック
+        if (i == 0) Sx.block(0, 0, nx, nx) = A;
+        else        Sx.block(i*nx, 0, nx, nx) = Ak;
+
+        // Su ブロック（下三角トープリッツ）
+        for (int j = 0; j <= i-1 && j < N-1; ++j) {
+            // 係数 A^{i-1-j} B が、行 i の列ブロック j に入る
+            Eigen::MatrixXd A_pow = Eigen::MatrixXd::Identity(nx, nx);
+            for (int p = 0; p < i-1-j; ++p) A_pow = A * A_pow;
+            Su.block(i*nx, j*nu, nx, nu) = A_pow * B;
+        }
+        if (i < N-1) Ak = A * Ak;
+    }
+}
+
 
 // VectorXf mpc_control(const VectorXf& x0, const VectorXf& x_ref,const MatrixXf H,
 //     const MatrixXf F_mpc,

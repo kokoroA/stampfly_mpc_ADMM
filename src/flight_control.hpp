@@ -32,6 +32,7 @@
 #include <FastLED.h>
 #include <vl53lx_platform.h>
 #include <memory>
+#include "mpc_matrices.h"
 
 #define EIGEN_STACK_ALLOCATION_LIMIT 0
 #define EIGEN_DONT_ALIGN_STATICALLY
