@@ -21,4 +21,4 @@ tinyu-zhao/INA3221
 mathertel/OneButton @ ^2.5.0
 
 # StampFly Flight Control (M5StampFly_mpc)
-このプロジェクトはstampflyの姿勢制御を角度と角速度の2重PIDフィードバックから制約無しMPCに置き換えたものです。
+このプロジェクトはstampflyの姿勢制御を角度と角速度の2重PIDフィードバックから制約有りのMPCをADMMで解くプログラムに置き換えたものです。
